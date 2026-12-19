@@ -1,9 +1,8 @@
 [package]
 name = "cargo-bridgerton"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
-publish = false
 description = "One build entry point for bridged crates: the JavaScript package and the Swift bindings"
 
 [[bin]]

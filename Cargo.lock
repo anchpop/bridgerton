@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "bridgerton"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "abort-signal",
  "bridgerton-macros",
@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "bridgerton-macros"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -166,7 +166,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cargo-bridgerton"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "libloading",

@@ -16,17 +16,17 @@ through it and run native screens against them.
 
 This standalone workspace was extracted from `libraries/bridgerton` at Yap
 commit `647e4e19cc3a4b33dd1fb5510adcc0b450258b8e`. It does not require a Yap checkout.
-With `bridgerton` and your crate in sibling directories, add to your crate’s `Cargo.toml`:
+Add to your crate’s `Cargo.toml`:
 
 ```toml
 [lib]
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
-bridgerton = { path = "../bridgerton" }
+bridgerton = "0.2.0"
 ```
 
-Install the build command once with `cargo install --locked --path ../bridgerton/cli`
+Install the build command once with `cargo install --locked cargo-bridgerton --version 0.2.0`
 from your crate. Use `cargo bridgerton` from your own workspace as shown below.
 On Xcode 27, set `strip = "none"` under `[profile.release]` in your workspace
 if dyld rejects the generated release library. The native ABI is Apple-only;
