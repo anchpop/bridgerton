@@ -17,6 +17,7 @@ name = "bridgerton"
 version = "0.2.0"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/anchpop/bridgerton"
 readme = "README.md"
 include = ["/src/**", "/tests/*.rs", "/Cargo.toml", "/README.md", "/THIRD_PARTY.md", "/licenses/**"]
 description = "One Rust API: real wasm-bindgen bindings for JavaScript and main-actor bindings for Swift"
