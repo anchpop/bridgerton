@@ -1,0 +1,62 @@
+[workspace]
+members = ["macros", "cli", "fixture"]
+exclude = ["fuzz"]
+resolver = "3"
+
+[profile.release]
+opt-level = "s"
+# Keep generated dylibs loadable by macOS 27 dyld with Xcode 27.
+strip = "none"
+
+[workspace.dependencies]
+serde_json = "1.0"
+wasm-bindgen = "0.2.122"
+
+[package]
+name = "bridgerton"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+readme = "README.md"
+include = ["/src/**", "/tests/*.rs", "/Cargo.toml", "/README.md", "/THIRD_PARTY.md", "/licenses/**"]
+description = "One Rust API: real wasm-bindgen bindings for JavaScript and main-actor bindings for Swift"
+
+[dependencies]
+abort-signal = "0.1.0"
+bridgerton-macros = { version = "0.1.0", path = "macros" }
+futures = "0.3.32"
+serde = { version = "1.0", features = ["derive"] }
+serde_json.workspace = true
+chrono = "0.4.44"
+log = "0.4"
+web-time = "1.1.0"
+xxhash-rust = { version = "0.8.15", features = ["xxh3", "const_xxh3"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["AbortSignal", "BroadcastChannel"] }
+serde-wasm-bindgen = "0.6"
+gloo-timers = { version = "0.3", features = ["futures"] }
+wasm-logger = "0.2.0"
+console_error_panic_hook = { version = "0.1.7", optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+inventory = "0.3"
+sha2 = "0.10"
+tokio = { version = "1.52.3", features = ["full"] }
+env_logger = "0.11.10"
+
+[dev-dependencies]
+wasm-bindgen-test = "0.3.72"
+
+[features]
+# Report browser panics to the console; a host toggle, not a binding feature.
+console_error_panic_hook = ["dep:console_error_panic_hook"]
+
+[[test]]
+name = "tokio-context"
+path = "tests/tokio_context.rs"
+harness = false

@@ -1,0 +1,2 @@
+[alias]
+bridgerton = "run -p cargo-bridgerton --quiet --"
