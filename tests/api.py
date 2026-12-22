@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = '''use bridgerton::bridge;
@@ -94,6 +95,8 @@ def main():
 
         def check(text, *args, failure=None, command="run"):
             source.write_text(text)
+            # Cargo compares modification times, which some file systems keep in whole seconds.
+            os.utime(source, (time.time() + 2,) * 2)
             result = subprocess.run(["cargo", command, "--offline", "--quiet", *args],
                                     cwd=directory, env=env, capture_output=True, text=True, timeout=180)
             if failure:
@@ -110,16 +113,16 @@ def main():
     let definition = bridgerton::exports::definition().unwrap();
     let types = definition.types.swift();
     assert!(types.contains("struct `Payload`") && types.contains("enum `Choice`"));
-    assert_eq!(definition.swift.matches("class `Probe`:").count(), 1);
-    assert!(definition.swift.contains("class `ReturnedOnly`:"));
-    assert!(definition.header.contains("bridgerton_returnedonly_free"));
-    assert!(definition.header.contains("bridgerton_probe_make"));
-    assert_eq!(definition.header.contains("bridgerton_probe_feature_payload"), cfg!(feature = "extra"));
-    assert_eq!(definition.header.contains("bridgerton_probe_selected"), cfg!(feature = "extra"));
+    assert_eq!(definition.swift().matches("class `Probe`:").count(), 1);
+    assert!(definition.swift().contains("class `ReturnedOnly`:"));
+    assert!(definition.header().contains("bridgerton_returnedonly_free"));
+    assert!(definition.header().contains("bridgerton_probe_make"));
+    assert_eq!(definition.header().contains("bridgerton_probe_feature_payload"), cfg!(feature = "extra"));
+    assert_eq!(definition.header().contains("bridgerton_probe_selected"), cfg!(feature = "extra"));
     assert_eq!(types.contains("struct `FeaturePayload`"), cfg!(feature = "extra"));
-    assert_eq!(definition.swift.matches("public convenience init(").count(), 2); // Probe and AbortController
-    assert!(!definition.header.contains("missing"));
-    assert!(!definition.header.contains("identity"));
+    assert_eq!(definition.swift().matches("public convenience init(").count(), 2); // Probe and AbortController
+    assert!(!definition.header().contains("missing"));
+    assert!(!definition.header().contains("identity"));
 ''')
         output = directory / "generated"
         native_source = native_source.replace("fn main() {", 'fn main() { bridgerton::native::generate(std::path::Path::new(' + json.dumps(str(output)) + ')).unwrap();')

@@ -1,4 +1,5 @@
-//! One declaration, real wasm-bindgen wrappers, and generated native C/Swift wrappers.
+//! One declaration, real wasm-bindgen wrappers, and native C wrappers with the metadata every
+//! native language's bindings are rendered from.
 //! Signatures outside the supported surface are rejected with a diagnostic rather than
 //! silently exported on one platform only.
 mod data;
@@ -551,10 +552,6 @@ fn object_with_arguments(item: syn::ItemStruct, arguments: bool) -> syn::Result<
     let class_name = name.to_string().trim_start_matches("r#").to_owned();
     let free_name = format!("bridgerton_{}_free", class_name.to_lowercase());
     let free_ident = format_ident!("{free_name}");
-    let header = format!("BridgeResult {free_name}(const void *handle);\n");
-    let swift = format!(
-        "\n@MainActor public final class `{class_name}`: BridgeObject {{\n    fileprivate var __bridgertonOwnedHandle: UnsafeRawPointer?\n    fileprivate var __bridgertonHandle: UnsafeRawPointer {{ guard let value = __bridgertonOwnedHandle else {{ preconditionFailure(\"bridgerton: object was consumed\") }}; return value }}\n    fileprivate func __bridgertonTakeHandle() -> UnsafeRawPointer {{ let value = __bridgertonHandle; __bridgertonOwnedHandle = nil; return value }}\n    internal init(bridgeHandle: UnsafeRawPointer) {{ _ = BridgeInterface.checked; __bridgertonOwnedHandle = bridgeHandle }}\n    isolated deinit {{ if let handle = __bridgertonOwnedHandle {{ _ = try! bridgeNumber({free_name}(handle)) }} }}\n}}\n"
-    );
     Ok(quote! {
         #item
         #[cfg(not(target_arch = "wasm32"))]
@@ -572,7 +569,6 @@ fn object_with_arguments(item: syn::ItemStruct, arguments: bool) -> syn::Result<
         }
         #[cfg(not(target_arch = "wasm32"))]
         impl ::bridgerton::schema::NativeType for #name {
-            fn return_decoder() -> &'static str { "bridgeReturn" }
             fn native_type(registry: &mut ::bridgerton::schema::Registry) -> ::bridgerton::schema::Type {
                 registry.object::<Self>(#class_name)
             }
@@ -585,23 +581,22 @@ fn object_with_arguments(item: syn::ItemStruct, arguments: bool) -> syn::Result<
         }
         #[cfg(not(target_arch = "wasm32"))]
         const _: () = {
-            fn definition() -> ::bridgerton::native::Definition {
-                let mut types = ::bridgerton::schema::Registry::default();
-                <#name as ::bridgerton::schema::NativeType>::native_type(&mut types);
-                let (header, swift) = ::bridgerton::native::qualify_export(#header, #swift, concat!(module_path!(), "::", stringify!(#name)), #free_name);
-                ::bridgerton::native::Definition { header, swift, types }
+            fn define(types: &mut ::bridgerton::schema::Registry) -> ::bridgerton::exports::Object {
+                <#name as ::bridgerton::schema::NativeType>::native_type(types);
+                ::bridgerton::exports::Object {
+                    name: #class_name,
+                    free: ::bridgerton::exports::Symbol {
+                        scope: concat!(module_path!(), "::", stringify!(#name)),
+                        name: #free_name,
+                    },
+                    thunk: |frame| unsafe { #free_ident(frame.read()) },
+                }
             }
             ::bridgerton::__inventory::submit! {
-                ::bridgerton::exports::Export::object::<#name>(#class_name, definition)
+                ::bridgerton::exports::Export::object::<#name>(#class_name, define)
             }
         };
     })
-}
-
-enum Input {
-    Number,
-    Borrowed(Box<Type>),
-    Data(Box<Type>),
 }
 
 fn last_name(ty: &Type) -> Option<String> {
@@ -613,18 +608,6 @@ fn last_name(ty: &Type) -> Option<String> {
             .map(|part| part.ident.to_string().trim_start_matches("r#").to_owned()),
         _ => None,
     }
-}
-
-fn input_kind(ty: &Type) -> syn::Result<Input> {
-    if last_name(ty).as_deref() == Some("u32") {
-        return Ok(Input::Number);
-    }
-    if let Type::Reference(reference) = ty
-        && reference.mutability.is_none()
-    {
-        return Ok(Input::Borrowed(reference.elem.clone()));
-    }
-    Ok(Input::Data(Box::new(ty.clone())))
 }
 
 fn resolved_return(output: &ReturnType, object: &Type) -> Type {
@@ -665,14 +648,8 @@ fn expand_impl_kind(
     let class_name =
         last_name(&ty).ok_or_else(|| syn::Error::new(ty.span(), "expected named type"))?;
     let mut native_functions = Vec::new();
-    let mut swift = if free_function.is_some() {
-        String::from("\n@MainActor\n")
-    } else {
-        format!("\nextension `{class_name}` {{\n")
-    };
-    let mut members = Vec::new();
     let mut constructors = 0;
-    let mut method_definitions = Vec::new();
+    let mut definitions = Vec::new();
 
     for entry in &mut item.items {
         let ImplItem::Fn(method) = entry else {
@@ -727,8 +704,6 @@ fn expand_impl_kind(
             ));
         }
         stability.validate(&method.sig)?;
-        let stable = stability.enabled();
-        let strong = matches!(stability, Stability::Strong);
         let method_name = &method.sig.ident;
         let method_label = method_name.to_string().trim_start_matches("r#").to_owned();
         let symbol_name = if free_function.is_some() {
@@ -756,16 +731,12 @@ fn expand_impl_kind(
             }
         }
 
-        members.push(quote! {(stringify!(#method_name), #constructor)});
         let mut native_args = Vec::new();
         let mut native_setup = Vec::new();
         let mut native_prepare = Vec::new();
         let mut native_values = Vec::new();
-        let mut c_args = Vec::new();
-        let mut swift_args = Vec::new();
-        let mut swift_values = Vec::new();
-        let mut lifetimes = Vec::new();
-        let mut owned_inputs = Vec::new();
+        let mut reads = Vec::new();
+        let mut arguments = Vec::new();
         for arg in &method.sig.inputs {
             match arg {
                 FnArg::Receiver(receiver) => {
@@ -780,10 +751,8 @@ fn expand_impl_kind(
                         ));
                     }
                     native_args.push(quote! { handle: *const ::std::ffi::c_void });
-                    c_args.push("const void *handle".to_string());
+                    reads.push(quote! { frame.read() });
                     native_setup.push(quote! { let object = unsafe { ::bridgerton::native::borrow_object::<#ty>(handle) }; });
-                    swift_values.push("__bridgertonHandle".to_string());
-                    lifetimes.push("self".to_string());
                 }
                 FnArg::Typed(arg) => {
                     let Pat::Ident(pattern) = &*arg.pat else {
@@ -791,37 +760,26 @@ fn expand_impl_kind(
                     };
                     let name = &pattern.ident;
                     let label = name.to_string().trim_start_matches("r#").to_owned();
-                    let name_text = format!("argument_{label}");
-                    let kind = input_kind(&arg.ty)?;
-                    match kind {
-                        Input::Data(ty) | Input::Borrowed(ty) => {
-                            let borrowed = matches!(&*arg.ty, Type::Reference(_));
-                            let rust_type: Type = if borrowed {
-                                syn::parse_quote! { <#ty as ::bridgerton::native::NativeBorrowed>::Owned }
-                            } else {
-                                (*ty).clone()
-                            };
-                            let index = owned_inputs.len();
-                            native_args.push(quote! { #name: <#rust_type as ::bridgerton::native::NativeArgument>::Abi });
-                            native_prepare.push(quote! { let #name = unsafe { <#rust_type as ::bridgerton::native::NativeArgument>::prepare_native(#name) }; });
-                            native_setup.push(quote! { let #name: #rust_type = unsafe { <#rust_type as ::bridgerton::native::NativeArgument>::from_prepared(#name)? }; });
-                            native_values.push(if borrowed {
-                                quote! { <#ty as ::bridgerton::native::NativeBorrowed>::borrow(&#name) }
-                            } else { quote! { #name } });
-                            c_args.push(format!("@abi_{index}@ {name_text}"));
-                            swift_args
-                                .push(format!("`{label}` {name_text}: @argument_type_{index}@"));
-                            swift_values.push(format!("@argument_value_{index}@"));
-                            owned_inputs.push((name_text, Box::new(rust_type)));
+                    let (rust_type, value): (Type, _) = match &*arg.ty {
+                        Type::Reference(reference) if reference.mutability.is_none() => {
+                            let ty = &reference.elem;
+                            (
+                                syn::parse_quote! { <#ty as ::bridgerton::native::NativeBorrowed>::Owned },
+                                quote! { <#ty as ::bridgerton::native::NativeBorrowed>::borrow(&#name) },
+                            )
                         }
-                        Input::Number => {
-                            native_args.push(quote! { #name: u32 });
-                            native_values.push(quote! { #name });
-                            c_args.push(format!("uint32_t {name_text}"));
-                            swift_args.push(format!("`{label}` {name_text}: UInt32"));
-                            swift_values.push(name_text);
-                        }
-                    }
+                        ty => (ty.clone(), quote! { #name }),
+                    };
+                    let argument = quote! { <#rust_type as ::bridgerton::native::NativeArgument> };
+                    native_args.push(quote! { #name: #argument::Abi });
+                    native_prepare
+                        .push(quote! { let #name = unsafe { #argument::prepare_native(#name) }; });
+                    native_setup.push(quote! { let #name: #rust_type = unsafe { #argument::from_prepared(#name)? }; });
+                    native_values.push(value);
+                    reads.push(quote! { frame.read() });
+                    arguments.push(quote! {
+                        ::bridgerton::exports::Argument { name: #label, kind: #argument::parameter(types) }
+                    });
                 }
             }
         }
@@ -833,7 +791,7 @@ fn expand_impl_kind(
         } else {
             quote! { object.#method_name(#(#native_values),*) #await_tokens }
         };
-        let native_body = if stable {
+        let native_body = if stability.enabled() {
             quote! { ::bridgerton::native::StableReturn::into_stable_return(#native_invoke) }
         } else {
             quote! { ::bridgerton::native::NativeReturn::into_native_return(#native_invoke) }
@@ -852,82 +810,62 @@ fn expand_impl_kind(
                 ::bridgerton::native::call(move || { #(#native_prepare)* #(#native_setup)* #native_body })
             }
         });
-        let method_header = format!(
-            "BridgeResult {symbol_name}({});\n",
-            if c_args.is_empty() {
-                "void".into()
-            } else {
-                c_args.join(", ")
-            }
-        );
-        let invocation = format!("{symbol_name}({})", swift_values.join(", "));
-        let invocation = if lifetimes.is_empty() {
-            invocation
+        let role = if free_function.is_some() {
+            quote! { Free }
+        } else if constructor {
+            quote! { Constructor }
+        } else if getter {
+            quote! { Getter }
+        } else if is_static {
+            quote! { Static }
         } else {
-            format!(
-                "withExtendedLifetime(({})) {{ {invocation} }}",
-                lifetimes.join(", ")
-            )
+            quote! { Method }
         };
-        let swift_args = swift_args.join(", ");
-        let arguments = owned_inputs.iter().enumerate().map(|(i, (name, ty))| {
-            let abi = format!("@abi_{i}@");
-            let type_marker = format!("@argument_type_{i}@");
-            let value_marker = format!("@argument_value_{i}@");
-            quote! {
-                method_header = method_header.replace(#abi, <#ty as ::bridgerton::native::NativeArgument>::C_TYPE);
-                args = args.replace(#type_marker, &<#ty as ::bridgerton::native::NativeArgument>::swift_type(&mut types));
-                invocation = invocation.replace(#value_marker, &<#ty as ::bridgerton::native::NativeArgument>::argument(#name));
-                if let Some(setup) = <#ty as ::bridgerton::native::NativeArgument>::task_signal(#name) { task_signals.push((#name, setup)); }
+        let stable = match stability {
+            Stability::None => quote! { None },
+            Stability::Weak => quote! { Some(::bridgerton::exports::Stable::Weak) },
+            Stability::Strong => quote! { Some(::bridgerton::exports::Stable::Strong) },
+        };
+        definitions.push(quote! {{
+            let (returns, failure) = ::bridgerton::exports::returns::<#output>(types);
+            ::bridgerton::exports::Function {
+                class: #class_name,
+                name: #method_label,
+                role: ::bridgerton::exports::Role::#role,
+                symbol: ::bridgerton::exports::Symbol {
+                    scope: concat!(module_path!(), "::", #class_name),
+                    name: #symbol_name,
+                },
+                thunk: |frame| unsafe { #symbol(#(#reads),*) },
+                is_async: #is_async,
+                stable: #stable,
+                arguments: vec![#(#arguments),*],
+                returns,
+                failure,
             }
-        });
-        let wraps = owned_inputs.iter().rev().map(|(name, ty)| {
-            quote! {
-                invocation = <#ty as ::bridgerton::native::NativeArgument>::wrap(#name, invocation);
-            }
-        });
-        let is_static = is_static && free_function.is_none();
-        let placeholder = format!("@method_{}@", method_definitions.len());
-        swift.push_str(&placeholder);
-        let mutable = (!owned_inputs.is_empty()).then(|| quote! {mut});
-        method_definitions.push(quote! {
-            {
-                let #mutable method_header = String::from(#method_header);
-                let #mutable args = String::from(#swift_args);
-                let #mutable invocation = String::from(#invocation);
-                let #mutable task_signals = Vec::new();
-                #(#arguments)*
-                #(#wraps)*
-                let (method_header, invocation) = ::bridgerton::native::qualify_export(&method_header, &invocation, concat!(module_path!(), "::", #class_name), #symbol_name);
-                header.push_str(&method_header);
-                let method = ::bridgerton::native::return_method::<#output>(&mut types, #method_label, &args, &invocation, #is_async, #is_static, #getter, #constructor, #class_name, &task_signals, #stable, #strong);
-                swift = swift.replace(#placeholder, &method);
-            }
-        });
-    }
-    if free_function.is_none() {
-        swift.push_str("}\n");
+        }});
     }
     let declaration = free_function.is_none().then(|| quote! { #item });
-    let register = if let Some(name) = free_function {
-        quote! { ::bridgerton::exports::Export::function::<#ty>(stringify!(#name), definition) }
+    let export_name = match &free_function {
+        Some(name) => name.to_string().trim_start_matches("r#").to_owned(),
+        None => class_name,
+    };
+    // An impl can export nothing (every method skipped or private); its registry stays unused.
+    let types = if definitions.is_empty() {
+        quote! { _ }
     } else {
-        quote! { ::bridgerton::exports::Export::methods::<#ty>(#class_name, &[#(#members),*], definition) }
+        quote! { types }
     };
     Ok(quote! {
         #declaration
         #(#native_functions)*
         #[cfg(not(target_arch = "wasm32"))]
         const _: () = {
-            fn definition() -> ::bridgerton::native::Definition {
-                let mut types=::bridgerton::schema::Registry::default();
-                let mut swift=String::from(#swift);
-                let mut header=String::new();
-                #(#method_definitions)*
-                ::bridgerton::native::Definition { header, swift, types }
+            fn define(#types: &mut ::bridgerton::schema::Registry) -> Vec<::bridgerton::exports::Function> {
+                vec![#(#definitions),*]
             }
             ::bridgerton::__inventory::submit! {
-                #register
+                ::bridgerton::exports::Export::functions::<#ty>(#export_name, define)
             }
         };
     })

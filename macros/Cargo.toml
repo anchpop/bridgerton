@@ -1,10 +1,10 @@
 [package]
 name = "bridgerton-macros"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/anchpop/bridgerton"
-description = "Attribute macro for bridgerton: one Rust impl, wasm-bindgen and Swift bindings"
+description = "Attribute macro for bridgerton: one Rust impl, wasm-bindgen, Swift and Kotlin bindings"
 
 [lib]
 proc-macro = true

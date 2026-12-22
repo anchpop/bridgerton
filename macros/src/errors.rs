@@ -106,8 +106,8 @@ pub fn expand(mut item: ItemEnum) -> syn::Result<TokenStream> {
                 let bytes = ::bridgerton::value::encode_with(|writer| writer.nested(|writer| match self {#(#arms),*}))?;
                 Ok(::bridgerton::native::typed_error_bytes(bytes))
             }
-            fn error_type(registry: &mut ::bridgerton::schema::Registry) -> Option<String> {
-                Some(registry.error_shape::<Self>(#label, |registry| ::bridgerton::schema::Shape::Enum(vec![#(#shapes),*])).swift())
+            fn failure(registry: &mut ::bridgerton::schema::Registry) -> ::bridgerton::schema::Failure {
+                registry.error_shape::<Self>(#label, |registry| ::bridgerton::schema::Shape::Enum(vec![#(#shapes),*]))
             }
         }
     };

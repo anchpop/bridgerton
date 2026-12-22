@@ -28,13 +28,16 @@ def native_test(bindings, work, simulator=None):
         source = re.sub(r"\b" + name + r"\b", matches[0], source)
     test = work / "Native.swift"
     test.write_text(source)
+    # with the private cache tests in the bindings' own file, as check.py does
+    bridge = work / "BridgeTests.swift"
+    bridge.write_text((bindings / "Bridge.swift").read_text() + (ROOT / "tests/StableCache.swift").read_text())
     info = json.loads((bindings / "build.json").read_text())
     extra = []
     if simulator:
         sdk = subprocess.check_output(["xcrun", "--sdk", "iphonesimulator", "--show-sdk-path"], text=True).strip()
         extra = ["-target", "arm64-apple-ios18.0-simulator", "-sdk", sdk]
     executable = work / "native-tests"
-    run("swiftc", "-O", "-swift-version", "6", "-strict-concurrency=complete", "-warnings-as-errors", "-parse-as-library", *extra, "-I", bindings, bindings / "Bridge.swift", test, ROOT / "tests/Values.swift", info["archives"][0], "-o", executable)
+    run("swiftc", "-O", "-swift-version", "6", "-strict-concurrency=complete", "-warnings-as-errors", "-parse-as-library", *extra, "-I", bindings, bridge, test, ROOT / "tests/Values.swift", info["archives"][0], "-o", executable)
     if simulator:
         run("xcrun", "simctl", "spawn", simulator, executable)
     else:

@@ -8,7 +8,7 @@ mod native {
     use crate::{
         Error,
         native::{self, NativeArgument, NativeOptionalArgument},
-        schema::{NativeType, Registry},
+        schema::{Parameter, Registry},
     };
     use std::ffi::c_void;
 
@@ -69,7 +69,6 @@ mod native {
     impl NativeArgument for AbortSignal {
         type Abi = *const c_void;
         type Prepared = *const c_void;
-        const C_TYPE: &'static str = "const void *";
         unsafe fn prepare_native(handle: Self::Abi) -> Self::Prepared {
             handle
         }
@@ -79,25 +78,13 @@ mod native {
             }
             Ok((*unsafe { native::borrow_object::<Self>(handle) }).clone())
         }
-        fn swift_type(registry: &mut Registry) -> String {
-            Self::native_type(registry).swift()
-        }
-        fn argument(name: &str) -> String {
-            format!("{name}.__bridgertonHandle")
-        }
-        fn wrap(name: &str, call: String) -> String {
-            format!("withExtendedLifetime({name}) {{ {call} }}")
-        }
-        fn task_signal(name: &str) -> Option<String> {
-            Some(format!(
-                "        let __abort_{name} = AbortController.child_of(signal: {name})\n        let {name} = __abort_{name}.signal()\n"
-            ))
+        fn parameter(_: &mut Registry) -> Parameter {
+            Parameter::Signal { optional: false }
         }
     }
     impl NativeOptionalArgument for AbortSignal {
         type Abi = *const c_void;
         type Prepared = *const c_void;
-        const C_TYPE: &'static str = "const void *";
         unsafe fn prepare_optional(handle: Self::Abi) -> Self::Prepared {
             handle
         }
@@ -108,19 +95,8 @@ mod native {
                 unsafe { AbortSignal::from_prepared(handle) }.map(Some)
             }
         }
-        fn optional_type(registry: &mut Registry) -> String {
-            format!("{}? = nil", AbortSignal::native_type(registry).swift())
-        }
-        fn optional_argument(name: &str) -> String {
-            format!("{name}?.__bridgertonHandle")
-        }
-        fn optional_wrap(name: &str, call: String) -> String {
-            format!("withExtendedLifetime({name}) {{ {call} }}")
-        }
-        fn optional_task_signal(name: &str) -> Option<String> {
-            Some(format!(
-                "        let __abort_{name} = AbortController.child_of(signal: {name})\n        let {name}: AbortSignal? = __abort_{name}.signal()\n"
-            ))
+        fn optional_parameter(_: &mut Registry) -> Parameter {
+            Parameter::Signal { optional: true }
         }
     }
 }

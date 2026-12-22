@@ -447,7 +447,7 @@ mod native_attributes {
     #[test]
     fn native_metadata_is_generated_without_marker_features() {
         let definition = bridgerton::exports::definition().unwrap();
-        assert!(definition.header.contains("bridgerton_probe_echo"));
+        assert!(definition.header().contains("bridgerton_probe_echo"));
         assert!(definition.types.swift().contains("struct `Payload`"));
         let input = Payload { value: 42 };
         let encoded = bridgerton::value::encode(&input).unwrap();

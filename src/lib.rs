@@ -1,4 +1,4 @@
-//! A deliberately small, experimental JavaScript/Swift bridge.
+//! A deliberately small, experimental JavaScript/Swift/Kotlin bridge.
 #[doc(hidden)]
 pub use bridgerton_macros::{
     __NativeValue, __TypeScript, __describe, __native_bridge, __native_function, __native_methods,
@@ -75,9 +75,13 @@ extern crate self as bridgerton;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod exports;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod kotlin;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod native;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod schema;
+#[cfg(not(target_arch = "wasm32"))]
+mod swift;
 #[doc(hidden)]
 #[cfg(not(target_arch = "wasm32"))]
 pub use inventory as __inventory;
@@ -334,7 +338,6 @@ macro_rules! __native_object_arguments {
         impl $crate::native::NativeArgument for $ty {
             type Abi = *const ::std::ffi::c_void;
             type Prepared = ::std::rc::Rc<Self>;
-            const C_TYPE: &'static str = "const void *";
             unsafe fn prepare_native(handle: Self::Abi) -> Self::Prepared {
                 unsafe { $crate::native::own_object(handle) }
             }
@@ -343,20 +346,16 @@ macro_rules! __native_object_arguments {
                     $crate::Error::new("cannot consume an object while Rust is borrowing it")
                 })
             }
-            fn swift_type(registry: &mut $crate::schema::Registry) -> String {
-                <Self as $crate::schema::NativeType>::native_type(registry).swift()
-            }
-            fn argument(name: &str) -> String {
-                format!("{name}.__bridgertonTakeHandle()")
-            }
-            fn wrap(_: &str, call: String) -> String {
-                call
+            fn parameter(registry: &mut $crate::schema::Registry) -> $crate::schema::Parameter {
+                $crate::schema::Parameter::Owned {
+                    object: <Self as $crate::schema::NativeType>::native_type(registry),
+                    optional: false,
+                }
             }
         }
         impl $crate::native::NativeOptionalArgument for $ty {
             type Abi = *const ::std::ffi::c_void;
             type Prepared = Option<::std::rc::Rc<$ty>>;
-            const C_TYPE: &'static str = "const void *";
             unsafe fn prepare_optional(handle: Self::Abi) -> Self::Prepared {
                 if handle.is_null() {
                     None
@@ -371,17 +370,13 @@ macro_rules! __native_object_arguments {
                     })
                     .transpose()
             }
-            fn optional_type(registry: &mut $crate::schema::Registry) -> String {
-                format!(
-                    "{}?",
-                    <$ty as $crate::schema::NativeType>::native_type(registry).swift()
-                )
-            }
-            fn optional_argument(name: &str) -> String {
-                format!("{name}?.__bridgertonTakeHandle()")
-            }
-            fn optional_wrap(_: &str, call: String) -> String {
-                call
+            fn optional_parameter(
+                registry: &mut $crate::schema::Registry,
+            ) -> $crate::schema::Parameter {
+                $crate::schema::Parameter::Owned {
+                    object: <$ty as $crate::schema::NativeType>::native_type(registry),
+                    optional: true,
+                }
             }
         }
     };
@@ -397,21 +392,16 @@ macro_rules! __native_value_argument {
     () => {
         type Abi = $crate::native::Bytes;
         type Prepared = $crate::native::Bytes;
-        const C_TYPE: &'static str = "BridgeBytes";
         unsafe fn prepare_native(value: Self::Abi) -> Self::Prepared {
             value
         }
         unsafe fn from_prepared(value: Self::Prepared) -> Result<Self, $crate::Error> {
             unsafe { $crate::native::read_value(value) }
         }
-        fn swift_type(registry: &mut $crate::schema::Registry) -> String {
-            <Self as $crate::schema::NativeType>::native_type(registry).swift()
-        }
-        fn argument(name: &str) -> String {
-            format!("__bytes_{name}")
-        }
-        fn wrap(name: &str, call: String) -> String {
-            format!("try withBridgeValue({name}) {{ __bytes_{name} in {call} }}")
+        fn parameter(registry: &mut $crate::schema::Registry) -> $crate::schema::Parameter {
+            $crate::schema::Parameter::Value(<Self as $crate::schema::NativeType>::native_type(
+                registry,
+            ))
         }
     };
 }
@@ -421,21 +411,18 @@ macro_rules! __native_optional_value_argument {
     () => {
         type Abi = $crate::native::Bytes;
         type Prepared = $crate::native::Bytes;
-        const C_TYPE: &'static str = "BridgeBytes";
         unsafe fn prepare_optional(value: Self::Abi) -> Self::Prepared {
             value
         }
         unsafe fn from_optional(value: Self::Prepared) -> Result<Option<Self>, $crate::Error> {
             unsafe { $crate::native::read_value(value) }
         }
-        fn optional_type(registry: &mut $crate::schema::Registry) -> String {
-            <Option<Self> as $crate::schema::NativeType>::native_type(registry).swift()
-        }
-        fn optional_argument(name: &str) -> String {
-            format!("__bytes_{name}")
-        }
-        fn optional_wrap(name: &str, call: String) -> String {
-            format!("try withBridgeValue({name}) {{ __bytes_{name} in {call} }}")
+        fn optional_parameter(
+            registry: &mut $crate::schema::Registry,
+        ) -> $crate::schema::Parameter {
+            $crate::schema::Parameter::Value(
+                <Option<Self> as $crate::schema::NativeType>::native_type(registry),
+            )
         }
     };
 }

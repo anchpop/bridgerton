@@ -264,3 +264,97 @@ pub fn stable_typed_result(
 pub fn stable_float(value: f64) -> Vec<f64> {
     vec![value]
 }
+
+// The shapes an application's client needs: a constructor that takes a record, every width of
+// number in one, pairs as headers, and an async text result.
+#[bridge(transparent)]
+#[derive(bridgerton::serde::Serialize, bridgerton::serde::Deserialize, Clone, Debug, PartialEq)]
+#[serde(crate = "bridgerton::serde")]
+pub enum Quality {
+    Low,
+    High,
+}
+
+#[bridge(transparent)]
+#[derive(bridgerton::serde::Serialize, bridgerton::serde::Deserialize, Clone, Debug, PartialEq)]
+#[serde(crate = "bridgerton::serde")]
+pub struct UploadSettings {
+    pub name: String,
+    pub scale: f64,
+    pub gain: f32,
+    pub limit: u64,
+    pub offset: i64,
+    pub retries: u8,
+    pub port: u16,
+    pub delta: i32,
+    pub quality: Quality,
+}
+
+#[bridge(opaque)]
+pub struct Uploads {
+    settings: UploadSettings,
+}
+
+#[bridge]
+impl Uploads {
+    #[bridge(constructor)]
+    pub fn new(settings: UploadSettings) -> Self {
+        Self { settings }
+    }
+    #[bridge(getter)]
+    pub fn settings(&self) -> UploadSettings {
+        self.settings.clone()
+    }
+    pub async fn upload(
+        &self,
+        bytes: Vec<u8>,
+        headers: Vec<(String, String)>,
+    ) -> Result<String, bridgerton::Error> {
+        super::sleep(1).await;
+        if bytes.is_empty() {
+            return Err(bridgerton::Error::new("nothing to upload"));
+        }
+        let headers: Vec<_> = headers.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        Ok(format!("{}:{}", bytes.len(), headers.join("&")))
+    }
+    pub fn describe(quality: Quality) -> String {
+        format!("{quality:?}")
+    }
+}
+
+#[bridge]
+pub fn shadowed_names(
+    town: u32,
+    kotlin: u32,
+) -> Result<super::Counter, super::native_interfaces::ReviewError> {
+    if kotlin == 0 {
+        return Err(super::native_interfaces::ReviewError::Offline);
+    }
+    let counter = super::Counter::new();
+    counter.set_value(town);
+    Ok(counter)
+}
+#[bridge]
+pub fn shadowed_pair(kotlin: u32) -> (u32, u32) {
+    (kotlin, kotlin)
+}
+/// JavaScript has nothing to throw for it.
+#[cfg(not(target_arch = "wasm32"))]
+#[bridge]
+pub fn null_error() -> Result<(), Option<String>> {
+    Err(None)
+}
+
+/// Pending `turns` times, waking itself at once each time.
+#[bridge]
+pub async fn spin(mut turns: u32) {
+    std::future::poll_fn(|context| {
+        if turns == 0 {
+            return std::task::Poll::Ready(());
+        }
+        turns -= 1;
+        context.waker().wake_by_ref();
+        std::task::Poll::Pending
+    })
+    .await
+}

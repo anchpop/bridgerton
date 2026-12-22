@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "bridgerton"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "abort-signal",
  "bridgerton-macros",
@@ -126,6 +126,7 @@ dependencies = [
  "futures",
  "gloo-timers",
  "inventory",
+ "jni-sys",
  "js-sys",
  "log",
  "serde",
@@ -144,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "bridgerton-macros"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -166,7 +167,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cargo-bridgerton"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "libloading",
@@ -550,6 +551,25 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "jni-sys"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6377a88cb3910bee9b0fa88d4f42e1d2da8e79915598f65fb0c7ee14c878af2"
+dependencies = [
+ "jni-sys-macros",
+]
+
+[[package]]
+name = "jni-sys-macros"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38c0b942f458fe50cdac086d2f946512305e5631e720728f2a61aabcd47a6264"
+dependencies = [
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

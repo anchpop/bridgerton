@@ -1,7 +1,7 @@
 # Bridgerton
 
 One Rust API produces real wasm-bindgen bindings for JavaScript and generated
-main-actor bindings for Swift. Rust objects and futures can contain `Rc`, `Cell`,
+main-thread bindings for Swift and for Kotlin on Android. Rust objects and futures can contain `Rc`, `Cell`,
 and `RefCell`: neither `Send` nor `Sync` is required.
 
 `src/` is the runtime (including the
@@ -23,14 +23,14 @@ Add to your crate’s `Cargo.toml`:
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
-bridgerton = "0.2.0"
+bridgerton = "0.3.0"
 ```
 
-Install the build command once with `cargo install --locked cargo-bridgerton --version 0.2.0`
+Install the build command once with `cargo install --locked cargo-bridgerton --version 0.3.0`
 from your crate. Use `cargo bridgerton` from your own workspace as shown below.
 On Xcode 27, set `strip = "none"` under `[profile.release]` in your workspace
-if dyld rejects the generated release library. The native ABI is Apple-only;
-other hosts can generate Swift sources but cannot run those bindings.
+if dyld rejects the generated release library. Native bindings run on Apple platforms
+(Swift) and on Android or a desktop JVM (Kotlin); other hosts can still generate sources.
 
 ## Start here
 
@@ -40,9 +40,12 @@ other hosts can generate Swift sources but cannot run those bindings.
   branches, foreign handles, or thread annotations in the application code.
 - [Swift usage and checks](tests/Native.swift).
 - [JavaScript usage and checks](tests/node.cjs).
-- [The macro](macros/src/lib.rs): derives both bindings from those methods.
-- [Rust runtime](src/native.rs) and
-  [Swift runtime template](src/runtime.swift): ownership and async.
+- [Kotlin usage and checks](tests/kotlin/Native.kt).
+- [The macro](macros/src/lib.rs): derives every binding from those methods. For native
+  hosts it emits C wrappers and [one description of each export](src/exports.rs), which
+  [Swift](src/swift.rs) and [Kotlin](src/kotlin.rs) render.
+- [Rust runtime](src/native.rs), and its
+  [Swift](src/runtime.swift) and [Kotlin](src/runtime.kt) counterparts: ownership and async.
 
 For example, the same Rust method:
 
@@ -65,6 +68,14 @@ let value = try await counter.add_later(
 )
 ```
 
+from Kotlin in any coroutine:
+
+```kotlin
+val counter = Counter()
+val controller = AbortController()
+val value = counter.add_later(amount = 3, milliseconds = 10, cancellation = controller.signal())
+```
+
 and JavaScript:
 
 ```js
@@ -75,7 +86,7 @@ const value = await counter.add_later(3, 10, controller.signal);
 
 The WASM macro expansion delegates ABI conversion, JavaScript object ownership,
 and Promise integration to wasm-bindgen. The native expansion emits a small C
-ABI and Swift source. The generator collects definitions emitted by the macro;
+ABI and its metadata. The generator collects definitions emitted by the macro;
 there is no second handwritten interface description. The bridge has no UniFFI
 dependency. Its Swift integer codec includes adapted UniFFI code; see
 [source attribution and license](THIRD_PARTY.md).
@@ -88,6 +99,7 @@ the `cli/` crate, so nothing needs installing:
 ```sh
 cargo bridgerton web --package my-app-core --release
 cargo bridgerton swift --package my-app-host --out-dir MyApp/Generated/Bindings
+cargo bridgerton kotlin --package my-app-core --out-dir app/generated --kotlin-package com.example.core
 ```
 
 `web` wraps wasm-pack (`--target web|nodejs|bundler`, `--out-dir`, `--release`,
@@ -96,7 +108,8 @@ bridge's generation entry point, writing `Bridge.swift`, `BridgeFFI.h`,
 `module.modulemap`, and `build.json`; `--target aarch64-apple-ios-sim --simulator UUID`
 (or `--runner`) executes the generator on that target instead of the host.
 `package` turns one or more `swift` outputs into an XCFramework plus a Swift
-package. There is no application-specific generator or list of exported objects.
+package. `kotlin` is described [below](#kotlin-and-android). There is no
+application-specific generator or list of exported objects.
 
 The struct annotation owns the Swift class, handle, and destructor. Each
 annotated impl contributes a Swift extension automatically, even in a different
@@ -104,6 +117,119 @@ file. Generated metadata registers through `inventory` across linked crates.
 The collector checks names and constructors across impls and orders output
 deterministically. Only metadata factories are shared: application objects and
 futures retain their existing thread confinement.
+
+## Kotlin and Android
+
+```sh
+export ANDROID_NDK_HOME=~/Library/Android/sdk/ndk/<version>
+cargo bridgerton kotlin --package my-app-core --release --locked \
+    --out-dir app/build/generated/bridgerton --kotlin-package com.example.core \
+    --target aarch64-linux-android --target x86_64-linux-android
+```
+
+This writes `Bridge.kt` (the API, in the package you name), `BridgeRuntime.kt` (always
+`town.bridgerton`, where its JNI symbols live), and, for each `--target`,
+`jniLibs/<abi>/lib<crate>.so`; `--jni-dir` puts the libraries elsewhere. Without a target
+only the sources are written. The crate needs no particular `crate-type`, and the Rust
+targets come from `rustup target add`. `--min-sdk` (default 26) is the API level the
+library links against. The metadata comes from a build for this machine, so an item under a
+`cfg` that differs between it and Android isn't supported: the app stops at its first call
+with "Kotlin bindings do not match".
+
+The Gradle module compiles both files and packages the libraries:
+
+```kotlin
+android {
+    sourceSets["main"].kotlin.directories.add("build/generated/bridgerton")
+    sourceSets["main"].jniLibs.directories.add("build/generated/bridgerton/jniLibs")
+}
+dependencies {
+    // Coroutines, and the main dispatcher every asynchronous call uses.
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
+}
+```
+
+Rust finds one class by name, so a shrunk build keeps it:
+`-keep class town.bridgerton.BridgeNative { *; }`. The library loads itself at the first
+call. An application can contain one such library.
+
+`--target` only sets the environment Cargo needs for the NDK. To build without it:
+
+```sh
+bin=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android26-clang
+export CC_aarch64_linux_android=$bin/aarch64-linux-android26-clang  # For C dependencies.
+export AR_aarch64_linux_android=$bin/llvm-ar
+cargo rustc --package my-app-core --lib --crate-type cdylib --release --target aarch64-linux-android
+```
+
+### Types
+
+| Rust | Kotlin |
+| --- | --- |
+| `bool`, `String`, `f32`, `f64`, `()` | `Boolean`, `String`, `Float`, `Double`, `Unit` |
+| `i8`, `u8`, `i16`, `u16`, `i32` | `Int` |
+| `u32`, `i64` | `Long` |
+| `u64`, `usize` | `Long`; a value past `Long.MAX_VALUE` fails |
+| `Vec<u8>` | `ByteArray` (compares by identity, also as a field of a data class) |
+| `Vec<T>`, `BTreeSet<T>`, `BTreeMap<K, V>` | `List<T>`, `Set<T>`, `Map<K, V>` |
+| `Option<T>` | `T?`; `Option<Option<T>>` fails generation |
+| pairs, triples | `Pair`, `Triple` |
+| `DateTime<Utc>` | `kotlin.time.Instant` |
+| transparent struct | `data class` (`data object` without fields) |
+| transparent enum without payloads | `enum class` |
+| any other transparent enum | `sealed interface` of `data class` and `data object` cases |
+| opaque struct | a class; `close()` frees it |
+| `Callback<(A, B)>` | `(A, B) -> Unit` |
+
+Numbers out of the Rust type's range throw before the call is made. Names stay as in
+Rust, between backticks where the declaration needs them. Getters become `val`s, and
+associated functions belong to the companion object.
+
+Generated classes carry no Compose annotations, and `List` fields make Compose treat a class as
+unstable. Name them in a
+[stability configuration file](https://developer.android.com/develop/ui/compose/performance/stability/fix#configuration-file)
+(`com.example.core.*` and `kotlin.collections.*`). That is a promise not to modify them: a
+`ByteArray`, or a `List` cast to a mutable one, can still be written to, and Compose would not
+notice. A [`stable`](#stable-return-values) result keeps its identity, too.
+
+### Behaviour
+
+- **Main thread.** Synchronous calls, and `close()`, throw an `IllegalStateException` on any
+  other thread. A `suspend` function can be called from anywhere and does its work on
+  `Dispatchers.Main`. Rust checks independently and aborts. On a desktop JVM, for tests, the
+  first thread to call the library becomes its main thread, and `Dispatchers.setMain`
+  supplies the dispatcher.
+- **Errors.** Everything thrown is a `BridgeError`, whose message is the Rust text for a
+  `bridgerton::Error`. An error type `LoadError` arrives as `LoadErrorException`, with the
+  value in `error`; a scalar error such as `String` as `BridgeFailure`, with `value`. Kotlin
+  has no checked exceptions, so a failed conversion in an infallible function throws too.
+  A Rust panic aborts the process. Its message goes to standard error, which Android
+  discards, so install a panic hook that writes to the system log.
+- **Cancellation.** Cancelling the coroutine drops a fallible (`Result`) call's future and
+  throws `CancellationException`. An infallible call runs to its end, even when its
+  coroutine was cancelled before it. An `AbortSignal` argument becomes a child that also
+  fires on cancellation, and never affects the caller's own; an optional one may be
+  omitted. (Take it by value, in Swift too: a `&AbortSignal` is the caller's own object.)
+- **Polling.** The first poll of a future, and every later one, is posted to the main
+  looper, so it never runs inside another Rust call. Arguments are read, and owned objects
+  consumed, when the function is called (from another thread, once it reaches the main one).
+- **Callbacks** run on the main thread and may call back into Rust. Rust keeps the lambda until
+  it drops the `Callback`. An exception can't unwind through Rust: it goes to the thread's
+  uncaught exception handler (on Android, a normal crash report).
+- **Objects** are `AutoCloseable`. `close()` frees now, twice is harmless, and any use after
+  it throws. An object nobody closed is freed by the first synchronous call after the garbage
+  collector found it unreachable, so on the main thread, with no finalizer or thread of its
+  own. Passing an object by value consumes it, unless a later argument can't be written: then
+  no call is made and it stays usable. A lambda that captures the object Rust stores it in is
+  a cycle no collector sees: unregister the callback or close the object.
+- **Names.** An exported method can't be called `close`, `wait`, or `notify`: every Kotlin object
+  has those already, and the generated class won't compile.
+
+One JNI function serves every export. It takes the export's position in the library's
+table and one byte array with all arguments, and returns one byte array: a header with the
+status, number, handle, and hash, then the encoded value. The fingerprint handshake at the
+first call guarantees that the table and the byte format match.
 
 ## Stable return values
 
@@ -138,9 +264,9 @@ unchanged, including `Option<Vec<u8>>` returning `Uint8Array | undefined`.
 
 - **`stable` (default):** JavaScript stores `WeakRef`s, cleaned up by a
   `FinalizationRegistry`. Equal objects retain `===` identity while a caller still
-  holds them; they can be collected when no caller does. Swift keeps at most 16
-  decoded values per function (FIFO eviction).
-- **`stable(strong)`:** JavaScript and Swift retain every distinct result for the
+  holds them; they can be collected when no caller does. Swift and Kotlin keep at most 16
+  decoded values per function (FIFO eviction); in Kotlin equal content is the same instance.
+- **`stable(strong)`:** JavaScript, Swift, and Kotlin retain every distinct result for the
   lifetime of the module. Use only for a finite, small result set, such as movie
   posters. Use default `stable` for streams of changing screen state, not `strong`:
   an unbounded stream would leak memory by design. Strong web caches need no
@@ -160,13 +286,14 @@ corrupts what every caller sees. Debug builds recursively freeze plain objects a
 arrays to catch mistakes. Typed arrays, ArrayBuffers, Map and Set are not frozen;
 those still require caller discipline, as do all results in release builds. Swift
 receives generated value types and retains ordinary copy-on-write/value semantics,
-so mutating a returned copy cannot mutate the cached value.
+so mutating a returned copy cannot mutate the cached value. Kotlin returns the cached instance
+itself: never write to a `ByteArray` in it, or to a collection through a cast.
 
 Costs are proportional to the returned data on every call. WASM streams
 serde values into a tagged, allocation-free XXH3 sink that preserves floating-point
 bits, nested boundaries, and arbitrary map keys, then skips JavaScript conversion
 on a cache hit. Native code hashes the existing encoded
-binary buffer and Swift skips decoding on a hit, freeing the fresh buffer either
+binary buffer and the host skips decoding on a hit, freeing the fresh buffer either
 way. Serialization/encoding and Rust execution are not skipped. Content identity
 assumes no XXH3-128 collision; this is a performance cache, not a cryptographic
 integrity check. Use deterministic serialization for reliable cache hits.
@@ -333,7 +460,8 @@ it does not implement observable Rust state or launch a native application.
    underlying Rust state stays on the main thread.
 2. Native entry points check the actual main thread before touching confined
    pointers. A caller bypassing Swift's isolation through raw C aborts before
-   the access. There are no `unsafe impl Send` or `unsafe impl Sync` declarations.
+   the access. No application object is `Send` or `Sync`: the only such declarations are for
+   the JVM's own process-wide handles.
 3. Each call retains its receiver and borrowed object arguments with `Rc` clones.
    Async calls move those references into the future, keeping borrows valid
    through suspension. By-value object arguments (including `Option<Object>`)
@@ -376,7 +504,10 @@ From the workspace root:
 python3 check.py
 ```
 
-Requires macOS, Rust with `wasm32-unknown-unknown`, Swift 6.2+, wasm-pack, and Node. TypeScript checks use
+Requires macOS, Rust with `wasm32-unknown-unknown`, `aarch64-linux-android`, and
+`x86_64-linux-android`, Swift 6.2+, wasm-pack, Node, Gradle with a JDK 17+ (`JAVA_HOME`), and
+the Android NDK (`ANDROID_NDK_HOME`, or `--skip-android`). The suites run side by side;
+name some (`python3 check.py kotlin`) to run only those. TypeScript checks use
 the TypeScript compiler from this directory's `package.json` (`pnpm install`
 here first). The browser check uses the same package's Playwright and Chromium;
 use `--skip-browser` if those are unavailable. Generated Swift, C headers, WASM packages, and executables
@@ -407,6 +538,9 @@ The checks cover:
   round trips on both platforms, including two encoded arguments in one call.
 - Matching Rust/Swift golden bytes, malformed values, every truncated prefix of
   a native record, and async execution after the host frees input buffers.
+- The Kotlin bindings on a desktop JVM with JNI checking on: every behaviour above, plus
+  collection of unreachable objects, arguments that can't be written, throwing callbacks, and
+  cancellation from inside a Rust call. The libraries for Android are built, not run.
 - A compiled SwiftUI view and TypeScript checks that catch wrong inputs/results.
 
 Validated locally with Swift 6.2.3 and Rust 1.96.0 on Apple Silicon macOS, plus
@@ -558,8 +692,8 @@ state and subscriptions, typed event creation, locked native persistence/reopen,
 and a running SwiftUI screen. Its XcodeGen app links iOS static libraries against
 host-generated bindings; no XCFramework is needed. `ForeignValue` and authenticated
 server sync validation remain deferred. Native
-foreign entry points are Apple-only; ordinary Rust APIs and source generation
-can compile elsewhere, but calling this native ABI on non-Apple hosts aborts.
+foreign entry points need Apple platforms or a JVM; ordinary Rust APIs and source generation
+can compile elsewhere, but calling this native ABI there aborts.
 
 A subscription token can be an opaque `#[bridge(opaque)]` object on both platforms,
 even if it is a small `Copy` type in Rust. It needs no codec or native type alias.
@@ -574,8 +708,8 @@ wrapper while letting the runtime supply its argument traits. Ordinary applicati
 objects use `#[bridge(opaque)]` and need no such configuration.
 
 Free functions take the same bare `#[bridge]` as impls and are exported on both
-platforms: real wasm-bindgen functions for JavaScript and main-actor functions
-for Swift. Add `#[bridgerton::stable]` in either attribute order to intern
+platforms: real wasm-bindgen functions for JavaScript, main-actor functions
+for Swift, and top-level functions for Kotlin. Add `#[bridgerton::stable]` in either attribute order to intern
 transparent results, or `#[bridgerton::stable(strong)]` for finite, small result
 sets; see [stable return values](#stable-return-values). The recommended rule is
 that every type or function crossing the boundary

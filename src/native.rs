@@ -114,12 +114,16 @@ impl BridgeResult {
 
 mod bindings;
 mod callbacks;
+mod frame;
+#[cfg(any(target_os = "android", target_os = "macos", target_os = "linux"))]
+mod jni;
 mod returns;
 pub use bindings::{
     NativeArgument, NativeBorrowed, NativeError, NativeObject, NativeOptionalArgument,
-    NativeReturn, StableReturn, return_method,
+    NativeReturn, StableReturn,
 };
 pub use callbacks::{CallbackArguments, callback_arguments};
+pub use frame::{Frame, FrameValue, Thunk};
 
 pub trait IntoResult {
     fn into_result(self) -> BridgeResult;
@@ -147,17 +151,45 @@ impl IntoResult for String {
 }
 
 #[cfg(target_vendor = "apple")]
-unsafe extern "C" {
-    fn pthread_main_np() -> std::ffi::c_int;
+fn is_process_main_thread() -> bool {
+    unsafe extern "C" {
+        fn pthread_main_np() -> std::ffi::c_int;
+    }
+    unsafe { pthread_main_np() != 0 }
+}
+#[cfg(target_os = "android")]
+fn is_process_main_thread() -> bool {
+    unsafe extern "C" {
+        fn gettid() -> i32;
+        fn getpid() -> i32;
+    }
+    unsafe { gettid() == getpid() }
+}
+#[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+fn is_process_main_thread() -> bool {
+    false // Rust APIs and generation work here, but no foreign runtime runs on it.
+}
+
+/// A desktop JVM's thread that first used the library. Its main thread is never the process's,
+/// so there the first caller takes that role; every other host leaves this empty.
+static JVM_THREAD: std::sync::OnceLock<std::thread::ThreadId> = std::sync::OnceLock::new();
+
+/// Whether the calling JVM thread is the one all calls belong on.
+#[cfg(any(target_os = "android", target_os = "macos", target_os = "linux"))]
+fn adopt_main_thread() -> bool {
+    if cfg!(target_os = "android") {
+        return is_process_main_thread();
+    }
+    let current = std::thread::current().id();
+    *JVM_THREAD.get_or_init(|| current) == current
 }
 
 /// An unconditional check before dereferencing any confined pointer, including on free.
 pub fn require_main_thread() {
-    #[cfg(target_vendor = "apple")]
-    let is_main = unsafe { pthread_main_np() != 0 };
-    #[cfg(not(target_vendor = "apple"))]
-    let is_main = false; // Non-Apple builds can use Rust APIs/generation, but not this Swift runtime.
-
+    let is_main = match JVM_THREAD.get() {
+        Some(owner) => *owner == std::thread::current().id(),
+        None => is_process_main_thread(),
+    };
     if !is_main {
         eprintln!("bridgerton: attempted native access outside the main thread");
         std::process::abort();
@@ -346,65 +378,37 @@ pub unsafe extern "C" fn bridgerton_buffer_free(buffer: Buffer) {
     }
 }
 
-pub struct Definition {
-    pub header: String,
-    pub swift: String,
-    pub types: crate::schema::Registry,
-}
-
-// Rust symbols carry the full module/type path. C aliases use its lossless hex
-// spelling, so equally named types in separate modules cannot collide at link time.
-#[doc(hidden)]
-pub fn qualify_export(header: &str, swift: &str, scope: &str, symbol: &str) -> (String, String) {
-    use std::fmt::Write;
-    let mut identifier = String::from("bridgerton_");
-    for byte in scope.bytes() {
-        write!(identifier, "{byte:02x}").unwrap();
-    }
-    identifier.push('_');
-    identifier.push_str(symbol);
-    let prefix = if cfg!(target_vendor = "apple") {
-        "_"
-    } else {
-        ""
-    };
-    let header = header
-        .replace(symbol, &identifier)
-        .replace(";", &format!(" __asm__(\"{prefix}{scope}::{symbol}\");"));
-    (header, swift.replace(symbol, &identifier))
-}
-
 // The handshake has a deliberately fixed ABI and runs before any generated call.
 // Hash both declarations and the codec/runtime implementation: unchanged C symbols
 // alone cannot detect a reordered record or a changed binary representation.
 fn binding_sources() -> Result<(String, String), Error> {
     let definition = crate::exports::definition()?;
-    definition.types.validate()?;
     Ok((
-        format!("{}{}", include_str!("runtime.h"), definition.header),
+        format!("{}{}", include_str!("runtime.h"), definition.header()),
         format!(
             "{}{}{}{}",
             include_str!("runtime.swift"),
             include_str!("value.swift"),
-            definition.swift,
+            definition.swift(),
             definition.types.swift()
         ),
     ))
 }
 
-fn fingerprint(header: &str, swift: &str) -> [u8; 32] {
+pub(crate) fn fingerprint(bindings: &[&str]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    for part in [
-        header,
-        swift,
+    let implementation = [
         include_str!("native.rs"),
         include_str!("native/bindings.rs"),
         include_str!("native/returns.rs"),
         include_str!("native/callbacks.rs"),
+        include_str!("native/frame.rs"),
+        include_str!("native/jni.rs"),
         include_str!("abort.rs"),
         include_str!("value.rs"),
-    ] {
+    ];
+    for part in bindings.iter().chain(&implementation) {
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part.as_bytes());
     }
@@ -422,14 +426,14 @@ pub unsafe extern "C" fn bridgerton_abi_v1_matches(expected: *const u8, len: usi
     }
     let actual = ACTUAL.get_or_init(|| {
         let (header, swift) = binding_sources().expect("invalid bridge definitions");
-        fingerprint(&header, &swift)
+        fingerprint(&[&header, &swift])
     });
     u8::from(unsafe { std::slice::from_raw_parts(expected, len) } == actual)
 }
 
 pub fn generate(output: &std::path::Path) -> std::io::Result<()> {
     let (header, swift) = binding_sources().map_err(std::io::Error::other)?;
-    let expected = fingerprint(&header, &swift)
+    let expected = fingerprint(&[&header, &swift])
         .map(|byte| byte.to_string())
         .join(", ");
     let swift = swift.replace("@bridge_interface_bytes@", &expected);
@@ -495,8 +499,32 @@ mod tests {
             unsafe { bridgerton_generate_v1(path.as_ptr(), path.len()) },
             0
         );
-        for name in ["Bridge.swift", "BridgeFFI.h", "module.modulemap"] {
-            assert!(output.join(name).is_file());
+        let (package, library) = ("town.example", "example");
+        assert_eq!(
+            unsafe {
+                crate::kotlin::bridgerton_generate_kotlin_v1(
+                    path.as_ptr(),
+                    path.len(),
+                    package.as_ptr(),
+                    package.len(),
+                    library.as_ptr(),
+                    library.len(),
+                )
+            },
+            0
+        );
+        for name in [
+            "Bridge.swift",
+            "BridgeFFI.h",
+            "module.modulemap",
+            "Bridge.kt",
+            "BridgeRuntime.kt",
+        ] {
+            assert!(
+                !std::fs::read_to_string(output.join(name))
+                    .unwrap()
+                    .contains("@package@")
+            );
         }
         std::fs::remove_dir_all(output).unwrap();
         assert_eq!(unsafe { bridgerton_generate_v1(std::ptr::null(), 0) }, 1);

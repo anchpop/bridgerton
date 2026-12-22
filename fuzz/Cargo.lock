@@ -5,7 +5,8 @@ version = 4
 [[package]]
 name = "abort-signal"
 version = "0.1.0"
-source = "git+https://github.com/anchpop/fetch-happen?rev=65f9906d5d3a7b994c6145ee6db9d12b1dae92ae#65f9906d5d3a7b994c6145ee6db9d12b1dae92ae"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "026bec2e5bcaf35abeb8e02f1e183a32cec723d5b5cd14cbadf831a432cf7965"
 dependencies = [
  "futures",
  "gloo-events",
@@ -117,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "bridgerton"
-version = "0.0.0"
+version = "0.3.0"
 dependencies = [
  "abort-signal",
  "bridgerton-macros",
@@ -126,6 +127,7 @@ dependencies = [
  "futures",
  "gloo-timers",
  "inventory",
+ "jni-sys",
  "js-sys",
  "log",
  "serde",
@@ -138,6 +140,7 @@ dependencies = [
  "wasm-logger",
  "web-sys",
  "web-time",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -150,7 +153,7 @@ dependencies = [
 
 [[package]]
 name = "bridgerton-macros"
-version = "0.0.0"
+version = "0.3.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -520,6 +523,25 @@ checksum = "3a69dcb3a21cfb32ce1cd056169337ca284af0766dd766e7878819b251a49204"
 dependencies = [
  "jiff-core",
  "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "jni-sys"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6377a88cb3910bee9b0fa88d4f42e1d2da8e79915598f65fb0c7ee14c878af2"
+dependencies = [
+ "jni-sys-macros",
+]
+
+[[package]]
+name = "jni-sys-macros"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38c0b942f458fe50cdac086d2f946512305e5631e720728f2a61aabcd47a6264"
+dependencies = [
  "quote",
  "syn 2.0.119",
 ]
@@ -1114,6 +1136,12 @@ checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link",
 ]
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "zmij"

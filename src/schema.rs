@@ -5,7 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Type {
     Scalar(&'static str),
+    /// A generated record, enum, or alias.
     Named(String),
+    /// A generated class over a Rust object.
+    Object(String),
     Optional(Box<Type>),
     Array(Box<Type>),
     Map(Box<Type>, Box<Type>),
@@ -14,20 +17,6 @@ pub enum Type {
     Triple(Box<Type>, Box<Type>, Box<Type>),
 }
 impl Type {
-    pub fn swift(&self) -> String {
-        match self {
-            Self::Scalar(s) => s.to_string(),
-            Self::Named(s) => format!("`{s}`"),
-            Self::Optional(t) => format!("Optional<{}>", t.swift()),
-            Self::Array(t) => format!("Array<{}>", t.swift()),
-            Self::Map(k, v) => format!("Dictionary<{}, {}>", k.swift(), v.swift()),
-            Self::Set(t) => format!("Swift.Set<{}>", t.swift()),
-            Self::Triple(a, b, c) => {
-                format!("BridgeTriple<{}, {}, {}>", a.swift(), b.swift(), c.swift())
-            }
-            Self::Pair(a, b) => format!("BridgePair<{}, {}>", a.swift(), b.swift()),
-        }
-    }
     fn identifier(&self) -> String {
         self.swift()
             .chars()
@@ -71,9 +60,6 @@ pub trait NativeType {
         Self: crate::value::Value,
     {
         crate::native::value(&self)
-    }
-    fn return_decoder() -> &'static str {
-        "bridgeValue"
     }
 }
 impl Registry {
@@ -124,27 +110,31 @@ impl Registry {
             Err(crate::Error::new(self.problems.join("\n")))
         }
     }
-    pub fn error<T: NativeType>(&mut self) -> String {
-        let ty = T::native_type(self);
-        if let Type::Named(name) = &ty
-            && let Some((_, Shape::Record(_) | Shape::Enum(_))) =
-                self.names.get(name).and_then(|rust| self.shapes.get(rust))
-        {
-            self.errors.insert(name.clone());
-            return ty.swift();
+    pub fn error<T: NativeType>(&mut self) -> Failure {
+        match T::native_type(self) {
+            Type::Named(name)
+                if matches!(self.shape(&name), Some(Shape::Record(_) | Shape::Enum(_))) =>
+            {
+                self.errors.insert(name.clone());
+                Failure::Typed(name)
+            }
+            ty => Failure::Value(ty),
         }
-        format!("BridgeFailure<{}>", ty.swift())
     }
-    pub fn error_shape<T>(&mut self, name: &str, shape: impl FnOnce(&mut Self) -> Shape) -> Type {
-        let ty = self.named::<T>(name, vec![], shape);
+    pub fn error_shape<T>(
+        &mut self,
+        name: &str,
+        shape: impl FnOnce(&mut Self) -> Shape,
+    ) -> Failure {
+        self.named::<T>(name, vec![], shape);
         self.errors.insert(name.into());
-        ty
+        Failure::Typed(name.into())
     }
 
     pub fn object<T>(&mut self, name: &str) -> Type {
         let rust = std::any::type_name::<T>();
         self.register(name, rust);
-        Type::Named(name.into())
+        Type::Object(name.into())
     }
 
     pub fn named<T>(
@@ -174,206 +164,50 @@ impl Registry {
         }
         Type::Named(name)
     }
-    pub fn merge(&mut self, other: Self) {
-        self.errors.extend(other.errors);
-        self.problems.extend(other.problems);
-        for (name, rust) in other.names {
-            self.register(&name, rust);
-        }
-        for (rust, value) in other.shapes {
-            if let Some(previous) = self.shapes.insert(rust, value.clone())
-                && previous != value
-            {
-                self.problems
-                    .push(format!("inconsistent type metadata for {rust}"));
-            }
-        }
+    pub(crate) fn shapes(&self) -> impl Iterator<Item = &(String, Shape)> {
+        self.shapes.values()
     }
-    pub fn swift(&self) -> String {
-        let mut swift: String = self
-            .shapes
-            .values()
-            .map(|(name, shape)| render(self, name, shape))
-            .collect();
-        for name in &self.errors {
-            swift += &format!("\nextension `{name}`: Swift.Error {{}}\n");
-        }
-        swift
+    /// Names of the types some exported function throws.
+    pub(crate) fn errors(&self) -> &BTreeSet<String> {
+        &self.errors
     }
+    pub(crate) fn shape(&self, name: &str) -> Option<&Shape> {
+        let rust = self.names.get(name)?;
+        self.shapes.get(rust).map(|(_, shape)| shape)
+    }
+}
 
-    // Follow only inline Swift storage. Collections and object references break
-    // layout cycles; Optional, pairs, records, and aliases do not. Rust Box<T>
-    // is erased in Swift, so its pointee participates in this analysis.
-    fn reaches(
-        &self,
-        ty: &Type,
-        target: &str,
-        seen: &mut BTreeSet<String>,
-        through_enums: bool,
-    ) -> bool {
-        match ty {
-            Type::Named(name) => {
-                if name == target {
-                    return true;
-                }
-                if !seen.insert(name.clone()) {
-                    return false;
-                }
-                match self.names.get(name).and_then(|rust| self.shapes.get(rust)) {
-                    Some((_, Shape::Alias(ty))) => self.reaches(ty, target, seen, through_enums),
-                    Some((_, Shape::Record(fields))) => fields
-                        .iter()
-                        .any(|f| self.reaches(&f.ty, target, seen, through_enums)),
-                    Some((_, Shape::Enum(_))) if !through_enums => false,
-                    Some((_, Shape::Enum(variants))) => variants
-                        .iter()
-                        .flat_map(|v| &v.fields)
-                        .any(|f| self.reaches(&f.ty, target, seen, through_enums)),
-                    None => false, // A bridged object is a Swift class reference.
-                }
-            }
-            Type::Optional(ty) => self.reaches(ty, target, seen, through_enums),
-            Type::Triple(a, b, c) => {
-                self.reaches(a, target, seen, through_enums)
-                    || self.reaches(b, target, seen, through_enums)
-                    || self.reaches(c, target, seen, through_enums)
-            }
-            Type::Pair(a, b) => {
-                self.reaches(a, target, seen, through_enums)
-                    || self.reaches(b, target, seen, through_enums)
-            }
-            Type::Scalar(_) | Type::Array(_) | Type::Map(_, _) | Type::Set(_) => false,
-        }
-    }
+/// How one argument crosses. `NativeArgument` implementations choose it, next to the ABI type
+/// it describes, and every language renders it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Parameter {
+    /// A `u32`, as itself.
+    Number,
+    /// Encoded bytes, borrowed for the call.
+    Value(Type),
+    /// An object's handle; the host keeps its reference.
+    Borrowed(Type),
+    /// An object's handle and the reference it owns.
+    Owned { object: Type, optional: bool },
+    /// A borrowed `AbortSignal`. An async call gets a child that follows its cancellation.
+    Signal { optional: bool },
+    Callback {
+        arguments: Vec<Type>,
+        optional: bool,
+    },
+}
 
-    fn indirect(&self, name: &str, variant: &Variant) -> bool {
-        variant
-            .fields
-            .iter()
-            .any(|f| self.reaches(&f.ty, name, &mut BTreeSet::new(), true))
-    }
+/// The error of a fallible export.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// `bridgerton::Error`: a message, like a failed conversion.
+    Message,
+    /// A named record or enum.
+    Typed(String),
+    /// A scalar or collection.
+    Value(Type),
 }
-fn label(s: &str) -> String {
-    format!("`{}`", s.trim_start_matches("r#"))
-}
-fn render(registry: &Registry, name: &str, shape: &Shape) -> String {
-    let mut out = String::new();
-    let escaped = label(name);
-    match shape {
-        Shape::Alias(ty) => {
-            out += &format!("public typealias {escaped} = {}\n", ty.swift());
-        }
-        Shape::Record(fields) => {
-            out += &format!("\npublic struct {escaped}: Hashable, Sendable {{\n");
-            for f in fields {
-                if registry.reaches(&f.ty, name, &mut BTreeSet::new(), false) {
-                    out += "    @BridgeIndirect\n";
-                }
-                out += &format!("    public var {}: {}\n", label(&f.name), f.ty.swift());
-            }
-            out += &format!(
-                "    public init({}) {{\n",
-                fields
-                    .iter()
-                    .map(|f| format!("{}: {}", label(&f.name), f.ty.swift()))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            for f in fields {
-                out += &format!("        self.{0} = {0}\n", label(&f.name));
-            }
-            out += "    }\n}\n";
-            out += &format!(
-                "extension {escaped}: BridgeValue {{\n    internal static func bridgeRead(_ reader: inout BridgeReader) throws -> Self {{\n        try reader.nested {{ reader in Self({}) }}\n    }}\n    internal func bridgeWrite(_ writer: inout BridgeWriter) throws {{\n        try writer.nested {{ writer in\n",
-                fields
-                    .iter()
-                    .map(|f| format!("{}: try reader.read()", f.name.trim_start_matches("r#")))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            for f in fields {
-                out += &format!(
-                    "            try self.{}.bridgeWrite(&writer)\n",
-                    label(&f.name)
-                );
-            }
-            out += "        }\n    }\n}\n";
-        }
-        Shape::Enum(variants) => {
-            out += &format!("\npublic enum {escaped}: Hashable, Sendable {{\n");
-            for v in variants {
-                let indirect = if registry.indirect(name, v) {
-                    "indirect "
-                } else {
-                    ""
-                };
-                out += &format!("    {indirect}case {}", label(&v.name));
-                if !v.fields.is_empty() {
-                    out += &format!(
-                        "({})",
-                        v.fields
-                            .iter()
-                            .map(|f| if v.named {
-                                format!("{}: {}", label(&f.name), f.ty.swift())
-                            } else {
-                                f.ty.swift()
-                            })
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    );
-                }
-                out += "\n";
-            }
-            out += &format!(
-                "}}\nextension {escaped}: BridgeValue {{\n    internal static func bridgeRead(_ reader: inout BridgeReader) throws -> Self {{\n        try reader.nested {{ reader in\n            switch try UInt32.bridgeRead(&reader) {{\n"
-            );
-            for (i, v) in variants.iter().enumerate() {
-                out += &format!("            case {}: return .{}", i + 1, label(&v.name));
-                if !v.fields.is_empty() {
-                    out += &format!(
-                        "({})",
-                        v.fields
-                            .iter()
-                            .map(|f| if v.named {
-                                format!("{}: try reader.read()", f.name.trim_start_matches("r#"))
-                            } else {
-                                "try reader.read()".into()
-                            })
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    );
-                }
-                out += "\n";
-            }
-            out += "            default: throw BridgeError(description: \"invalid enum tag\")\n            }\n        }\n    }\n    internal func bridgeWrite(_ writer: inout BridgeWriter) throws {\n        try writer.nested { writer in\n            switch self {\n";
-            for (i, v) in variants.iter().enumerate() {
-                out += &format!(
-                    "            case {}.{}",
-                    if v.fields.is_empty() { "" } else { "let " },
-                    label(&v.name)
-                );
-                if !v.fields.is_empty() {
-                    out += &format!(
-                        "({})",
-                        (0..v.fields.len())
-                            .map(|i| format!("field_{i}"))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    );
-                }
-                out += &format!(
-                    ":\n                try UInt32({}).bridgeWrite(&writer)\n",
-                    i + 1
-                );
-                for i in 0..v.fields.len() {
-                    out += &format!("                try field_{i}.bridgeWrite(&writer)\n");
-                }
-            }
-            out += "            }\n        }\n    }\n}\n";
-        }
-    }
-    out
-}
+
 macro_rules! scalar {
     ($($rust:ty => $swift:literal),* $(,)?)=>{$(impl crate::native::CallbackArguments for $rust { crate::__native_callback_value!(); } impl NativeType for $rust {fn native_type(_: &mut Registry)->Type {Type::Scalar($swift)}} impl crate::native::NativeReturn for $rust { crate::__native_value_return!(); }
 impl crate::native::NativeArgument for $rust { crate::__native_value_argument!(); }
@@ -395,17 +229,11 @@ impl crate::native::NativeOptionalArgument for () {
     crate::__native_optional_value_argument!();
 }
 impl<T: NativeType> NativeType for Option<T> {
-    fn return_decoder() -> &'static str {
-        "bridgeReturn"
-    }
     fn native_type(r: &mut Registry) -> Type {
         Type::Optional(Box::new(T::native_type(r)))
     }
 }
 impl<T: NativeType> NativeType for Vec<T> {
-    fn return_decoder() -> &'static str {
-        "bridgeReturn"
-    }
     fn native_type(r: &mut Registry) -> Type {
         Type::Array(Box::new(T::native_type(r)))
     }
@@ -426,9 +254,6 @@ impl<A: NativeType, B: NativeType> NativeType for (A, B) {
     }
 }
 impl<T: NativeType> NativeType for Box<T> {
-    fn return_decoder() -> &'static str {
-        T::return_decoder()
-    }
     fn native_type(r: &mut Registry) -> Type {
         T::native_type(r)
     }
@@ -440,15 +265,12 @@ impl NativeType for chrono::DateTime<chrono::Utc> {
 }
 
 macro_rules! direct_return {
-    ($rust:ty, $swift:literal, $decoder:literal) => {
+    ($rust:ty, $swift:literal) => {
         impl crate::native::CallbackArguments for $rust {
             crate::__native_callback_value!();
         }
         impl crate::native::NativeReturn for $rust {
             crate::__native_value_return!();
-        }
-        impl crate::native::NativeArgument for $rust {
-            crate::__native_value_argument!();
         }
         impl crate::native::NativeOptionalArgument for $rust {
             crate::__native_optional_value_argument!();
@@ -460,14 +282,28 @@ macro_rules! direct_return {
             fn return_value(self) -> Result<crate::native::BridgeResult, crate::Error> {
                 Ok(crate::native::IntoResult::into_result(self))
             }
-            fn return_decoder() -> &'static str {
-                $decoder
-            }
         }
     };
 }
-direct_return!(u32, "UInt32", "bridgeNumber");
-direct_return!(String, "String", "bridgeString");
+direct_return!(u32, "UInt32");
+direct_return!(String, "String");
+// The one argument that is its own ABI type.
+impl crate::native::NativeArgument for u32 {
+    type Abi = u32;
+    type Prepared = u32;
+    unsafe fn prepare_native(value: u32) -> u32 {
+        value
+    }
+    unsafe fn from_prepared(value: u32) -> Result<u32, crate::Error> {
+        Ok(value)
+    }
+    fn parameter(_: &mut Registry) -> Parameter {
+        Parameter::Number
+    }
+}
+impl crate::native::NativeArgument for String {
+    crate::__native_value_argument!();
+}
 
 impl<K: crate::value::Value + NativeType + Ord, V: crate::value::Value + NativeType>
     crate::native::NativeReturn for BTreeMap<K, V>

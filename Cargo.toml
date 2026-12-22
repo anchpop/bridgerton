@@ -14,17 +14,17 @@ wasm-bindgen = "0.2.122"
 
 [package]
 name = "bridgerton"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/anchpop/bridgerton"
 readme = "README.md"
 include = ["/src/**", "/tests/*.rs", "/Cargo.toml", "/README.md", "/THIRD_PARTY.md", "/licenses/**"]
-description = "One Rust API: real wasm-bindgen bindings for JavaScript and main-actor bindings for Swift"
+description = "One Rust API: real wasm-bindgen bindings for JavaScript and main-thread bindings for Swift and Kotlin"
 
 [dependencies]
 abort-signal = "0.1.0"
-bridgerton-macros = { version = "=0.2.0", path = "macros" }
+bridgerton-macros = { version = "=0.3.0", path = "macros" }
 futures = "0.3.32"
 serde = { version = "1.0", features = ["derive"] }
 serde_json.workspace = true
@@ -48,6 +48,10 @@ inventory = "0.3"
 sha2 = "0.10"
 tokio = { version = "1.52.3", features = ["full"] }
 env_logger = "0.11.10"
+
+# The JVM hosts: Android, and a desktop to test on.
+[target.'cfg(any(target_os = "android", target_os = "macos", target_os = "linux"))'.dependencies]
+jni-sys = "0.4.1"
 
 [dev-dependencies]
 wasm-bindgen-test = "0.3.72"

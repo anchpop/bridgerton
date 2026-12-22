@@ -33,11 +33,7 @@ pub fn decode<T: Value>(bytes: &[u8]) -> Result<T, Error> {
     if bytes.len() > MAX_BYTES {
         return Err(Error::new("value exceeds byte limit"));
     }
-    let mut reader = Reader {
-        bytes,
-        depth: 0,
-        remaining_items: MAX_ITEMS,
-    };
+    let mut reader = Reader::new(bytes);
     let value = T::read(&mut reader)?;
     if !reader.bytes.is_empty() {
         return Err(Error::new("trailing value bytes"));
@@ -51,7 +47,14 @@ pub struct Reader<'a> {
     remaining_items: usize,
 }
 impl<'a> Reader<'a> {
-    fn take(&mut self, count: usize) -> Result<&'a [u8], Error> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            depth: 0,
+            remaining_items: MAX_ITEMS,
+        }
+    }
+    pub(crate) fn take(&mut self, count: usize) -> Result<&'a [u8], Error> {
         if count > self.bytes.len() {
             return Err(Error::new("truncated value"));
         }

@@ -1,9 +1,10 @@
-//! `cargo bridgerton`: one build entry point for both platforms.
+//! `cargo bridgerton`: one build entry point for every platform.
 //!
 //! `web` wraps wasm-pack for the JavaScript package. `swift` builds a package's
 //! library, loads the host build to run the bridge's Swift generator (or runs
 //! it on an iOS target), and records build metadata. `package` turns one or
-//! more `swift` outputs into an XCFramework plus a Swift package.
+//! more `swift` outputs into an XCFramework plus a Swift package. `kotlin` runs the
+//! Kotlin generator from the host build too, and builds the library for Android.
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use std::{
@@ -36,6 +37,8 @@ enum Cmd {
     Swift(Swift),
     /// Package generated Swift bindings as an XCFramework and Swift package.
     Package(Package),
+    /// Generate Kotlin bindings, and build the library for Android.
+    Kotlin(Kotlin),
 }
 
 #[derive(Args)]
@@ -97,6 +100,32 @@ struct Package {
     out_dir: PathBuf,
 }
 
+#[derive(Args)]
+struct Kotlin {
+    #[command(flatten)]
+    build: Build,
+    /// Where Bridge.kt and BridgeRuntime.kt go.
+    #[arg(long)]
+    out_dir: PathBuf,
+    /// The package of the generated API.
+    #[arg(long)]
+    kotlin_package: String,
+    /// Android target to build the library for (repeatable): aarch64-linux-android or
+    /// x86_64-linux-android. Without one, only the Kotlin sources are written.
+    #[arg(long)]
+    target: Vec<String>,
+    /// Where the libraries go, one directory per ABI; defaults to `jniLibs` in the output
+    /// directory.
+    #[arg(long)]
+    jni_dir: Option<PathBuf>,
+    /// The Android NDK; defaults to $ANDROID_NDK_HOME.
+    #[arg(long)]
+    ndk: Option<PathBuf>,
+    /// The oldest Android API level the library must load on.
+    #[arg(long, default_value_t = 26)]
+    min_sdk: u32,
+}
+
 fn main() -> ExitCode {
     // Invoked as `cargo bridgerton ...` the first argument is the subcommand name itself.
     let mut args: Vec<OsString> = std::env::args_os().collect();
@@ -107,6 +136,7 @@ fn main() -> ExitCode {
         Cmd::Web(web) => web.run(),
         Cmd::Swift(swift) => swift.run(),
         Cmd::Package(package) => package.run(),
+        Cmd::Kotlin(kotlin) => kotlin.run(),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -145,7 +175,6 @@ fn output(command: &mut Command) -> Result<String> {
 struct Metadata {
     package_id: String,
     manifest_dir: PathBuf,
-    target_directory: PathBuf,
 }
 
 impl Build {
@@ -178,9 +207,6 @@ impl Build {
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_default(),
-            target_directory: PathBuf::from(
-                metadata["target_directory"].as_str().unwrap_or_default(),
-            ),
         })
     }
 
@@ -194,6 +220,67 @@ impl Build {
         for feature in &self.features {
             command.args(["--features", feature]);
         }
+    }
+}
+
+/// What Cargo built from the package's library target.
+struct Library {
+    archives: Vec<PathBuf>,
+    shared: Vec<PathBuf>,
+    stderr: String,
+}
+
+impl Build {
+    fn library(&self, configure: impl FnOnce(&mut Command)) -> Result<Library> {
+        let package_id = self.metadata()?.package_id;
+        let mut command = Command::new("cargo");
+        command
+            .args(["rustc", "--manifest-path"])
+            .arg(&self.manifest_path)
+            .args(["--package", &self.package, "--lib"])
+            .arg("--message-format=json-render-diagnostics")
+            // Colors would wrap the native-static-libs note `swift` parses.
+            .env("CARGO_TERM_COLOR", "never");
+        self.cargo_flags(&mut command);
+        if self.release {
+            command.arg("--release");
+        }
+        configure(&mut command);
+        println!(
+            "+ {}",
+            std::iter::once("cargo".to_owned())
+                .chain(command.get_args().map(|a| a.to_string_lossy().into_owned()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let built = command.stderr(Stdio::piped()).output()?;
+        let stderr = String::from_utf8_lossy(&built.stderr).into_owned();
+        eprint!("{stderr}");
+        if !built.status.success() {
+            return Err("cargo build failed".into());
+        }
+        let mut library = Library {
+            archives: Vec::new(),
+            shared: Vec::new(),
+            stderr,
+        };
+        for line in String::from_utf8_lossy(&built.stdout).lines() {
+            let Ok(artifact) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if artifact["reason"] != "compiler-artifact" || artifact["package_id"] != package_id {
+                continue;
+            }
+            for name in artifact["filenames"].as_array().into_iter().flatten() {
+                let path = PathBuf::from(name.as_str().unwrap_or_default());
+                match path.extension().and_then(|e| e.to_str()) {
+                    Some("a") => library.archives.push(path),
+                    Some("dylib" | "so" | "dll") => library.shared.push(path),
+                    _ => {}
+                }
+            }
+        }
+        Ok(library)
     }
 }
 
@@ -219,19 +306,45 @@ impl Web {
     }
 }
 
-fn generate(library: &Path, output: &Path) -> Result<()> {
-    // Build-time metadata has no thread-confined application objects or buffers.
+// Build-time metadata has no thread-confined application objects or buffers.
+fn generate_swift(library: &Path, output: &Path) -> Result<()> {
     type Generate = unsafe extern "C" fn(*const u8, usize) -> u32;
     let library = unsafe { libloading::Library::new(library)? };
     let entry: libloading::Symbol<Generate> = unsafe { library.get(b"bridgerton_generate_v1")? };
-    let path = output
-        .canonicalize()
-        .unwrap_or_else(|_| output.to_path_buf());
+    let path = absolute(output);
     let path = path.to_string_lossy();
     if unsafe { entry(path.as_ptr(), path.len()) } != 0 {
         return Err("Swift generation failed (see stderr)".into());
     }
     Ok(())
+}
+
+fn generate_kotlin(library: &Path, output: &Path, package: &str, name: &str) -> Result<()> {
+    type Generate =
+        unsafe extern "C" fn(*const u8, usize, *const u8, usize, *const u8, usize) -> u32;
+    let library = unsafe { libloading::Library::new(library)? };
+    let entry: libloading::Symbol<Generate> =
+        unsafe { library.get(b"bridgerton_generate_kotlin_v1")? };
+    let path = absolute(output);
+    let path = path.to_string_lossy();
+    let status = unsafe {
+        entry(
+            path.as_ptr(),
+            path.len(),
+            package.as_ptr(),
+            package.len(),
+            name.as_ptr(),
+            name.len(),
+        )
+    };
+    if status != 0 {
+        return Err("Kotlin generation failed (see stderr)".into());
+    }
+    Ok(())
+}
+
+fn absolute(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn sha256(path: &Path) -> Result<String> {
@@ -258,7 +371,6 @@ fn xcrun_sdk_path(sdk: &str) -> Result<String> {
 
 impl Swift {
     fn run(self) -> Result<()> {
-        let metadata = self.build.metadata()?;
         let host = host_triple()?;
         let cross = self.target.as_ref().is_some_and(|target| *target != host);
         if cross && self.runner.is_none() && self.simulator.is_none() {
@@ -267,55 +379,16 @@ impl Swift {
         if self.simulator.is_some() && self.target.as_deref() != Some("aarch64-apple-ios-sim") {
             return Err("--simulator requires --target aarch64-apple-ios-sim".into());
         }
-        let mut command = Command::new("cargo");
-        command
-            .args(["rustc", "--manifest-path"])
-            .arg(&self.build.manifest_path)
-            .args(["--package", &self.build.package, "--lib"])
-            .arg("--message-format=json-render-diagnostics")
-            // Colors would wrap the native-static-libs note parsed below.
-            .env("CARGO_TERM_COLOR", "never");
-        if let Some(target) = &self.target {
-            command.args(["--target", target]);
-        }
-        self.build.cargo_flags(&mut command);
-        if self.build.release {
-            command.arg("--release");
-        }
-        command.args(["--", "--print=native-static-libs"]);
-        println!(
-            "+ {}",
-            std::iter::once("cargo".to_owned())
-                .chain(command.get_args().map(|a| a.to_string_lossy().into_owned()))
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
-        let built = command.stderr(Stdio::piped()).output()?;
-        let stderr = String::from_utf8_lossy(&built.stderr).into_owned();
-        eprint!("{stderr}");
-        if !built.status.success() {
-            return Err("cargo build failed".into());
-        }
-        let mut archives = Vec::new();
-        let mut libraries = Vec::new();
-        for line in String::from_utf8_lossy(&built.stdout).lines() {
-            let Ok(artifact) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            if artifact["reason"] != "compiler-artifact"
-                || artifact["package_id"] != metadata.package_id
-            {
-                continue;
+        let Library {
+            archives,
+            shared: libraries,
+            stderr,
+        } = self.build.library(|command| {
+            if let Some(target) = &self.target {
+                command.args(["--target", target]);
             }
-            for name in artifact["filenames"].as_array().into_iter().flatten() {
-                let path = PathBuf::from(name.as_str().unwrap_or_default());
-                match path.extension().and_then(|e| e.to_str()) {
-                    Some("a") => archives.push(path),
-                    Some("dylib" | "so" | "dll") => libraries.push(path),
-                    _ => {}
-                }
-            }
-        }
+            command.args(["--", "--print=native-static-libs"]);
+        })?;
         let native_notes = stderr
             .lines()
             .filter_map(|line| line.strip_prefix("note: native-static-libs: "))
@@ -340,9 +413,8 @@ impl Swift {
             let [library] = &libraries[..] else {
                 return Err("expected one host-native cdylib; add cdylib to the package's crate-type and build for this host".into());
             };
-            generate(library, &self.out_dir)?;
+            generate_swift(library, &self.out_dir)?;
         }
-        let absolute = |path: &PathBuf| path.canonicalize().unwrap_or_else(|_| path.clone());
         let archive_hashes = archives
             .iter()
             .map(|path| Ok((absolute(path).to_string_lossy().into_owned(), sha256(path)?)))
@@ -362,7 +434,6 @@ impl Swift {
             self.out_dir.join("build.json"),
             format!("{}\n", serde_json::to_string_pretty(&info)?),
         )?;
-        let _ = metadata.target_directory;
         println!(
             "Generated Swift bindings in {}",
             absolute(&self.out_dir).display()
@@ -423,6 +494,93 @@ impl Swift {
         copy_tree(&target_output, &self.out_dir)?;
         fs::remove_dir_all(&temporary)?;
         Ok(())
+    }
+}
+
+const ANDROID: &[(&str, &str)] = &[
+    // (target, ABI directory)
+    ("aarch64-linux-android", "arm64-v8a"),
+    ("x86_64-linux-android", "x86_64"),
+];
+
+impl Kotlin {
+    fn run(self) -> Result<()> {
+        let abis = self
+            .target
+            .iter()
+            .map(|target| {
+                ANDROID
+                    .iter()
+                    .find(|(name, _)| name == target)
+                    .ok_or_else(|| format!("unsupported Android target: {target}"))
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        // Only a shared library is needed, whatever the manifest declares.
+        let host = self
+            .build
+            .library(|command| _ = command.args(["--crate-type", "cdylib"]))?;
+        let library = shared(&host)?;
+        let name = library
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .map(|name| name.strip_prefix("lib").unwrap_or(name))
+            .ok_or("the library has no name")?;
+        fs::create_dir_all(&self.out_dir)?;
+        generate_kotlin(library, &self.out_dir, &self.kotlin_package, name)?;
+        println!(
+            "Generated Kotlin bindings in {}",
+            absolute(&self.out_dir).display()
+        );
+        for (target, abi) in abis {
+            let toolchain = self.toolchain()?;
+            let clang = toolchain.join(format!("{target}{}-clang", self.min_sdk));
+            let variable = target.replace('-', "_");
+            let built = self.build.library(|command| {
+                command
+                    .args(["--target", target, "--crate-type", "cdylib"])
+                    .env(
+                        format!("CARGO_TARGET_{}_LINKER", variable.to_uppercase()),
+                        &clang,
+                    )
+                    // For build scripts that compile C, such as ring's.
+                    .env(format!("CC_{variable}"), &clang)
+                    .env(
+                        format!("CXX_{variable}"),
+                        toolchain.join(format!("{target}{}-clang++", self.min_sdk)),
+                    )
+                    .env(format!("AR_{variable}"), toolchain.join("llvm-ar"));
+            })?;
+            let directory = self
+                .jni_dir
+                .clone()
+                .unwrap_or_else(|| self.out_dir.join("jniLibs"))
+                .join(abi);
+            fs::create_dir_all(&directory)?;
+            let destination = directory.join(format!("lib{name}.so"));
+            fs::copy(shared(&built)?, &destination)?;
+            println!("Built {}", absolute(&destination).display());
+        }
+        Ok(())
+    }
+
+    fn toolchain(&self) -> Result<PathBuf> {
+        let ndk = self
+            .ndk
+            .clone()
+            .or_else(|| std::env::var_os("ANDROID_NDK_HOME").map(PathBuf::from))
+            .ok_or("building for Android needs --ndk or ANDROID_NDK_HOME")?;
+        // Named after the machine the NDK is for: there is one.
+        let prebuilt = fs::read_dir(ndk.join("toolchains/llvm/prebuilt"))?
+            .next()
+            .ok_or("the NDK has no toolchain")??;
+        Ok(prebuilt.path().join("bin"))
+    }
+}
+
+fn shared(library: &Library) -> Result<&Path> {
+    match &library.shared[..] {
+        [library] => Ok(library),
+        _ => Err("expected one shared library".into()),
     }
 }
 

@@ -1,10 +1,10 @@
 [package]
 name = "cargo-bridgerton"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/anchpop/bridgerton"
-description = "One build entry point for bridged crates: the JavaScript package and the Swift bindings"
+description = "One build entry point for bridged crates: the JavaScript package and the Swift and Kotlin bindings"
 
 [[bin]]
 name = "cargo-bridgerton"
