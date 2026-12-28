@@ -23,11 +23,22 @@ Add to your crate’s `Cargo.toml`:
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
-bridgerton = "0.3.0"
+bridgerton = "0.3.1"
 ```
 
-Install the build command once with `cargo install --locked cargo-bridgerton --version 0.3.0`
-from your crate. Use `cargo bridgerton` from your own workspace as shown below.
+Install the build command once with `cargo install --locked cargo-bridgerton --version 0.3.1`,
+then use `cargo bridgerton` from your own workspace as shown below. Or install nothing: if the
+workspace has an xtask, depend on `cargo-bridgerton` there and add its commands to your own, so
+Cargo.lock keeps the generator on the version you chose:
+
+```rust
+#[derive(clap::Subcommand)]
+enum Task {
+    #[command(subcommand)]
+    Bridgerton(cargo_bridgerton::Bridgerton), // task.run() does the work
+}
+```
+
 On Xcode 27, set `strip = "none"` under `[profile.release]` in your workspace
 if dyld rejects the generated release library. Native bindings run on Apple platforms
 (Swift) and on Android or a desktop JVM (Kotlin); other hosts can still generate sources.
